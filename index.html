@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Radio Rock Kariri v2.1 player estavel 2026-12-17 -->
 <title>Rádio Rock Kariri — Ao Vivo | Juazeiro do Norte - CE</title>
 <meta name="description" content="Rádio Rock Kariri — rock ao vivo de Juazeiro do Norte - CE. Ouça agora, peça sua música pelo WhatsApp e conheça os patrocinadores.">
 <meta name="theme-color" content="#000000">
@@ -216,11 +217,11 @@ function parseTrackTitle(title){
   if(parts.length>=2){return {artist:parts[0].trim(),track:parts.slice(1).join(' - ').trim()};}
   return {artist:'Rádio Rock Kariri',track:String(title||'').trim()||'Rádio Rock Kariri'};
 }
-let isPlaying=false,delay=parseInt(localStorage.getItem('rk_delay')||'22',10)||0;
+let isPlaying=false,wantPlaying=false,connecting=false,delay=parseInt(localStorage.getItem('rk_delay')||'22',10)||0;
 let savedVol=parseFloat(localStorage.getItem('rk_volume')||'1');if(isNaN(savedVol)||savedVol<0||savedVol>1)savedVol=1;
 let pendingMeta=null,countdownTimer=null,pendingCountdown=0;
 let isAdmin=sessionStorage.getItem('rk_admin')==='1';
-let reconnectAttempts=0,reconnectTimer=null;
+let reconnectAttempts=0,reconnectTimer=null,watchdogTimer=null,attemptSeq=0,connectStartedAt=0,lastProgressAt=0,lastTimePos=0,metaSource=null;
 let sleepEnd=null,sleepTimer=null;
 const audio=document.getElementById('audio'),playBtn=document.getElementById('playBtn'),cover=document.getElementById('cover'),trackEl=document.getElementById('track'),artistEl=document.getElementById('artist');
 const statusPill=document.getElementById('statusPill'),statusText=document.getElementById('statusText');
@@ -235,8 +236,8 @@ function setMediaSession(artist,track){
   try{
     if(!('mediaSession' in navigator))return;
     navigator.mediaSession.metadata=new MediaMetadata({title:track||'Rádio Rock Kariri',artist:artist||'Rádio Rock Kariri',album:'Rádio Rock Kariri',artwork:[{src:LOGO_OF,sizes:'512x512',type:'image/jpeg'}]});
-    navigator.mediaSession.setActionHandler('play',()=>{playBtn.click();});
-    navigator.mediaSession.setActionHandler('pause',()=>{playBtn.click();});
+    navigator.mediaSession.setActionHandler('play',()=>{if(!wantPlaying)startPlayback();});
+    navigator.mediaSession.setActionHandler('pause',()=>{stopPlayback();});
   }catch(e){}
 }
 function getHistory(){return loadJSON('rk_history',[]);}
@@ -433,39 +434,105 @@ document.querySelectorAll('[data-sleep]').forEach(function(b){
   b.onclick=function(){setSleep(parseInt(b.getAttribute('data-sleep'),10));};
 });
 document.getElementById('sleepCancel').onclick=function(){clearSleep();toast('Timer cancelado');};
+/* RK-PLAYER-START — player estável v2.1 (17/12/2026)
+   Um toque só: se a conexão falhar ou travar, ele reconecta sozinho
+   (sem desistir) até tocar ou o ouvinte pausar. */
+function freshStreamUrl(){return AUDIO_URL+(AUDIO_URL.indexOf('?')>=0?'&':'?')+'rk='+Date.now();}
+function setPlayUI(){
+  if(wantPlaying&&isPlaying){playBtn.textContent='■';playBtn.style.background='#fff';playBtn.setAttribute('aria-label','Pausar a rádio');}
+  else if(wantPlaying){playBtn.textContent='…';playBtn.style.background='#FFD700';playBtn.setAttribute('aria-label','Conectando à rádio — toque para cancelar');}
+  else{playBtn.textContent='▶';playBtn.style.background='#00D4FF';playBtn.setAttribute('aria-label','Tocar a rádio ao vivo');}
+}
+function clearReconnect(){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}}
+function stopWatchdog(){if(watchdogTimer){clearInterval(watchdogTimer);watchdogTimer=null;}}
+function startWatchdog(){
+  stopWatchdog();lastProgressAt=Date.now();lastTimePos=audio.currentTime||0;
+  watchdogTimer=setInterval(function(){
+    if(!wantPlaying){stopWatchdog();return;}
+    var t=audio.currentTime||0;
+    if(t>lastTimePos+0.25){lastTimePos=t;lastProgressAt=Date.now();return;}
+    /* sem avanço de áudio: conectando tem 15s, tocando tem 12s de tolerância
+       antes de reconectar — 'stalled'/'waiting' sozinhos não derrubam nada */
+    var limite=connecting?15000:12000;
+    if(Date.now()-lastProgressAt>limite){lastProgressAt=Date.now();scheduleReconnect(0);}
+  },2000);
+}
 function stopPlayback(){
+  wantPlaying=false;isPlaying=false;connecting=false;attemptSeq++;
+  clearReconnect();stopWatchdog();reconnectAttempts=0;
   try{audio.pause();}catch(e){}
   try{audio.removeAttribute('src');audio.load();}catch(e){}
-  isPlaying=false;playBtn.textContent='▶';playBtn.style.background='#00D4FF';playBtn.setAttribute('aria-label','Tocar a rádio ao vivo');
-  cover.classList.remove('spin');document.getElementById('liveDot').style.display='none';setStatus('paused','PAUSADO');
+  cover.classList.remove('spin');document.getElementById('liveDot').style.display='none';
+  setPlayUI();setStatus('paused','PAUSADO');
 }
-async function startPlayback(){
-  try{
-    audio.pause();audio.src=AUDIO_URL;audio.load();
-    await audio.play();
-    isPlaying=true;reconnectAttempts=0;
-    playBtn.textContent='■';playBtn.style.background='#fff';playBtn.setAttribute('aria-label','Pausar a rádio');
-    cover.classList.add('spin');document.getElementById('liveDot').style.display='block';setStatus('live','AO VIVO');
-    setMediaSession(artistEl.textContent,trackEl.textContent);
-    connectMeta();
-  }catch(err){setStatus('off','FORA DO AR');if(typeof toast==='function'){toast('Não consegui tocar agora. Toque no play novamente.');} setStatus('off','TOQUE NO PLAY NOVAMENTE');}
+function tryPlay(seq){
+  if(!wantPlaying||seq!==attemptSeq)return;
+  connecting=true;setPlayUI();
+  setStatus('reconnecting',reconnectAttempts>0?'RECONECTANDO…':'CONECTANDO…');
+  try{audio.pause();}catch(e){}
+  audio.src=freshStreamUrl(); /* URL nova a cada tentativa: redirect/token frescos, sem conexão morta */
+  var pr;
+  try{pr=audio.play();}catch(err){onPlayFail(seq,err);return;}
+  if(pr&&pr.catch)pr.catch(function(err){onPlayFail(seq,err);});
+  startWatchdog();
 }
-playBtn.onclick=function(){if(!isPlaying){startPlayback();}else{stopPlayback();}};
-audio.addEventListener('playing',function(){reconnectAttempts=0;if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}if(isPlaying)setStatus('live','AO VIVO');});
-audio.addEventListener('error',scheduleReconnect);
-audio.addEventListener('stalled',scheduleReconnect);
-function scheduleReconnect(){
-  if(!isPlaying)return;
-  if(reconnectAttempts>=5){setStatus('off','FORA DO AR');return;}
-  const backoff=[3000,6000,12000,20000,30000][reconnectAttempts]||30000;
+function onPlayFail(seq,err){
+  if(!wantPlaying||seq!==attemptSeq)return; /* tentativa antiga interrompida: ignora */
+  if(err&&err.name==='AbortError')return;   /* load()/pause() de uma tentativa mais nova */
+  if(err&&err.name==='NotAllowedError'){
+    /* o navegador exige um toque novo: aí sim pede, sem loop */
+    wantPlaying=false;connecting=false;isPlaying=false;clearReconnect();stopWatchdog();
+    cover.classList.remove('spin');document.getElementById('liveDot').style.display='none';
+    setPlayUI();setStatus('off','TOQUE NO PLAY');
+    toast('Toque no play para ouvir a rádio.');
+    return;
+  }
+  scheduleReconnect();
+}
+function scheduleReconnect(delayMs){
+  if(!wantPlaying||reconnectTimer)return;
+  connecting=true;isPlaying=false;setPlayUI();
   reconnectAttempts++;
-  setStatus('reconnecting','RECONECTANDO… ('+reconnectAttempts+'/5)');
-  if(reconnectTimer)clearTimeout(reconnectTimer);
-  reconnectTimer=setTimeout(function(){
-    if(!isPlaying)return;
-    try{audio.pause();audio.src=AUDIO_URL;audio.load();audio.play().catch(function(){scheduleReconnect();});}catch(e){scheduleReconnect();}
-  },backoff);
+  var backoff=(typeof delayMs==='number')?delayMs:Math.min(1000*Math.pow(2,reconnectAttempts-1),15000);
+  setStatus('reconnecting','RECONECTANDO…');
+  var seq=++attemptSeq;
+  reconnectTimer=setTimeout(function(){reconnectTimer=null;tryPlay(seq);},backoff);
 }
+function startPlayback(){
+  if(wantPlaying)return; /* já conectando/tocando: toque repetido não interrompe */
+  wantPlaying=true;reconnectAttempts=0;connectStartedAt=Date.now();
+  connectMeta();
+  tryPlay(++attemptSeq);
+}
+playBtn.onclick=function(){
+  if(!wantPlaying){startPlayback();return;}
+  /* toque repetido logo no começo é impaciência, não cancelamento:
+     ignora nos 3 primeiros segundos de conexão */
+  if(!isPlaying&&Date.now()-connectStartedAt<3000)return;
+  stopPlayback();
+};
+audio.addEventListener('playing',function(){
+  if(!wantPlaying)return;
+  isPlaying=true;connecting=false;reconnectAttempts=0;clearReconnect();
+  lastProgressAt=Date.now();lastTimePos=audio.currentTime||0;
+  cover.classList.add('spin');document.getElementById('liveDot').style.display='block';
+  setPlayUI();setStatus('live','AO VIVO');
+  setMediaSession(artistEl.textContent,trackEl.textContent);
+  startWatchdog();
+});
+audio.addEventListener('waiting',function(){
+  if(wantPlaying&&isPlaying)setStatus('reconnecting','CARREGANDO…');
+});
+audio.addEventListener('error',function(){if(wantPlaying)scheduleReconnect();});
+audio.addEventListener('ended',function(){if(wantPlaying)scheduleReconnect(0);});
+/* 'stalled' não reconecta na hora: quem decide é o watchdog (sem avanço = reconecta) */
+window.addEventListener('online',function(){
+  if(wantPlaying&&!isPlaying){clearReconnect();reconnectAttempts=0;tryPlay(++attemptSeq);}
+});
+document.addEventListener('visibilitychange',function(){
+  if(!document.hidden&&wantPlaying&&audio.paused&&!connecting){clearReconnect();tryPlay(++attemptSeq);}
+});
+/* RK-PLAYER-END */
 document.getElementById('vol').oninput=function(e){const v=parseFloat(e.target.value);audio.volume=v;saveJSON('rk_volume',v);audio.muted=(v===0);document.getElementById('muteBtn').textContent=audio.muted?'🔇':'🔊';};
 document.getElementById('muteBtn').onclick=function(){audio.muted=!audio.muted;document.getElementById('muteBtn').textContent=audio.muted?'🔇':'🔊';};
 document.getElementById('shareBtn').onclick=function(){
@@ -480,8 +547,9 @@ document.getElementById('copyLinkBtn').onclick=function(){
 };
 document.getElementById('delay').oninput=function(e){delay=parseInt(e.target.value,10);localStorage.setItem('rk_delay',delay);document.getElementById('delayVal').textContent=delay;};
 function connectMeta(){
+  if(metaSource)return; /* uma conexão de metadados só, sem acumular a cada play */
   try{
-    const es=new EventSource(META_URL);
+    const es=new EventSource(META_URL);metaSource=es;
     es.onmessage=function(e){
       try{
         const data=JSON.parse(e.data);const title=data.streamTitle||data.title||'';
